@@ -1,0 +1,737 @@
+#!/bin/bash
+set -euo pipefail
+
+SIM_BASE="$HOME/Library/Developer/CoreSimulator/Devices"
+METADATA_FILE=".com.apple.mobile_container_manager.metadata.plist"
+CONFIG_DIR="$HOME/.config/simdb"
+ALIASES_FILE="$CONFIG_DIR/aliases"
+DEFAULT_FILE="$CONFIG_DIR/default"
+
+usage() {
+    cat <<'USAGE'
+simdb — Find and open SQLite databases from iOS Simulator and physical devices
+
+Usage:
+  simdb                          Open the default database (if set)
+  simdb <name-or-bundle-id>      Find databases and open one (resolves aliases)
+  simdb -l, --list               List all app databases and their bundle identifiers
+  simdb -s, --select <table>     Open and run SELECT * FROM <table>
+  simdb -q, --query <sql>        Execute a SQL query and print results (non-interactive)
+  simdb -t, --tables             List tables in the database (non-interactive)
+  simdb -m, --mode <mode>        SQLite output mode (default: line)
+  simdb -a, --all                Include Apple system databases in results
+  simdb -h, --help               Show this help
+
+  simdb alias <name> <bundle-id> Create an alias
+  simdb alias -l                 List aliases
+  simdb alias -d <name>          Delete an alias
+
+  simdb default                  Set the default database (interactive picker)
+  simdb default <name-or-id>     Set default from a bundle id or alias
+  simdb default -c               Clear the default
+
+  simdb device                                   List connected physical devices
+  simdb device <device> <bundle-id-or-alias>     Pull app container and open db
+  simdb device <device> <bundle-id> --refresh    Force re-pull from device
+  simdb push <device> <bundle-id-or-alias>       Push cached db back to device
+
+Examples:
+  simdb alias construcao com.mobuss.Construcao.lobo
+  simdb construcao
+  simdb default construcao
+  simdb
+  simdb -q "SELECT * FROM OBRA LIMIT 5"
+  simdb -t
+  simdb construcao -q "SELECT COUNT(*) FROM OBRA"
+  simdb device
+  simdb device "Felipe's iPhone" construcao -t
+  simdb device "Felipe's iPhone" construcao -q "SELECT * FROM OBRA LIMIT 3"
+  simdb push "Felipe's iPhone" construcao
+USAGE
+    exit 0
+}
+
+ensure_config_dir() {
+    [[ -d "$CONFIG_DIR" ]] || mkdir -p "$CONFIG_DIR"
+}
+
+# Resolve bundle identifier from a metadata plist
+get_bundle_id() {
+    /usr/libexec/PlistBuddy -c "Print :MCMMetadataIdentifier" "$1" 2>/dev/null || echo "unknown"
+}
+
+# Get simulator device name from a device UUID
+get_device_name() {
+    local device_dir="$SIM_BASE/$1"
+    local plist="$device_dir/device.plist"
+    if [[ -f "$plist" ]]; then
+        /usr/libexec/PlistBuddy -c "Print :name" "$plist" 2>/dev/null || echo "unknown device"
+    else
+        echo "unknown device"
+    fi
+}
+
+# Extract device UUID from a path under SIM_BASE
+device_uuid_from_path() {
+    echo "$1" | sed -n "s|$SIM_BASE/\([^/]*\)/.*|\1|p"
+}
+
+is_apple_id() {
+    [[ "$1" == com.apple.* ]] || [[ "$1" == group.com.apple.* ]]
+}
+
+# Find the database path for a given bundle_id and db_name
+find_db_path() {
+    local target_bundle="$1"
+    local target_db="$2"
+
+    while IFS= read -r plist_path; do
+        [[ -z "$plist_path" ]] && continue
+        local bundle_id
+        bundle_id=$(get_bundle_id "$plist_path")
+        if [[ "$bundle_id" == "$target_bundle" ]]; then
+            local container_dir
+            container_dir=$(dirname "$plist_path")
+            local found
+            found=$(find "$container_dir" -name "$target_db" 2>/dev/null | head -1)
+            if [[ -n "$found" ]]; then
+                echo "$found"
+                return 0
+            fi
+        fi
+    done < <(find "$SIM_BASE" \( -path "*/Containers/Data/Application/*" -o -path "*/Containers/Shared/AppGroup/*" \) \
+        -name "$METADATA_FILE" 2>/dev/null)
+
+    return 1
+}
+
+# Open sqlite3 — interactive with optional SELECT, or non-interactive with --query/--tables
+run_sqlite3() {
+    local db_path="$1"
+    if [[ -n "$QUERY_SQL" ]]; then
+        sqlite3 -cmd ".mode $OUTPUT_MODE" -cmd ".headers on" "$db_path" "$QUERY_SQL"
+    elif [[ "$LIST_TABLES" == true ]]; then
+        sqlite3 "$db_path" ".tables"
+    elif [[ -n "$SELECT_TABLE" ]]; then
+        exec sqlite3 "$db_path" \
+            -cmd ".mode $OUTPUT_MODE" \
+            -cmd ".headers on" \
+            -cmd "SELECT * FROM $SELECT_TABLE;"
+    else
+        exec sqlite3 "$db_path"
+    fi
+}
+
+# --- Alias functions ---
+
+# Resolve a name through aliases; returns the original input if no alias found
+resolve_alias() {
+    local name="$1"
+    if [[ -f "$ALIASES_FILE" ]]; then
+        local value
+        value=$(grep -i "^${name}=" "$ALIASES_FILE" 2>/dev/null | head -1 | cut -d= -f2-)
+        if [[ -n "$value" ]]; then
+            echo "$value"
+            return
+        fi
+    fi
+    echo "$name"
+}
+
+cmd_alias() {
+    ensure_config_dir
+    local sub="${1:-}"
+    shift 2>/dev/null || true
+
+    case "$sub" in
+        -l|--list|"")
+            if [[ ! -f "$ALIASES_FILE" ]] || [[ ! -s "$ALIASES_FILE" ]]; then
+                echo "No aliases configured."
+                echo "Usage: simdb alias <name> <bundle-id>"
+                return
+            fi
+            echo "Aliases:"
+            while IFS='=' read -r name value; do
+                [[ -z "$name" ]] && continue
+                printf "  %-20s -> %s\n" "$name" "$value"
+            done < "$ALIASES_FILE"
+            ;;
+        -d|--delete)
+            local target="${1:-}"
+            if [[ -z "$target" ]]; then
+                echo "Usage: simdb alias -d <name>"
+                exit 1
+            fi
+            if [[ ! -f "$ALIASES_FILE" ]]; then
+                echo "No aliases configured."
+                exit 1
+            fi
+            if grep -qi "^${target}=" "$ALIASES_FILE"; then
+                sed -i '' "/^${target}=/Id" "$ALIASES_FILE"
+                echo "Alias '$target' removed."
+            else
+                echo "Alias '$target' not found."
+                exit 1
+            fi
+            ;;
+        *)
+            local name="$sub"
+            local bundle_id="${1:-}"
+            if [[ -z "$bundle_id" ]]; then
+                echo "Usage: simdb alias <name> <bundle-id>"
+                exit 1
+            fi
+            # Remove existing alias with same name (case-insensitive)
+            if [[ -f "$ALIASES_FILE" ]]; then
+                sed -i '' "/^${name}=/Id" "$ALIASES_FILE"
+            fi
+            echo "${name}=${bundle_id}" >> "$ALIASES_FILE"
+            echo "Alias set: $name -> $bundle_id"
+            ;;
+    esac
+}
+
+# --- Default functions ---
+
+cmd_default() {
+    ensure_config_dir
+    local sub="${1:-}"
+
+    case "$sub" in
+        -c|--clear)
+            rm -f "$DEFAULT_FILE"
+            echo "Default cleared."
+            ;;
+        "")
+            # Interactive: find all databases and let user pick
+            pick_default
+            ;;
+        *)
+            # Set default from a bundle id or alias
+            local resolved
+            resolved=$(resolve_alias "$sub")
+            pick_default "$resolved"
+            ;;
+    esac
+}
+
+# Collect databases, let user pick, save as default
+pick_default() {
+    local target_id="${1:-}"
+    local db_paths=()
+    local db_bundle_ids=()
+    local db_labels=()
+
+    while IFS= read -r plist_path; do
+        [[ -z "$plist_path" ]] && continue
+
+        local container_dir
+        container_dir=$(dirname "$plist_path")
+
+        local bundle_id
+        bundle_id=$(get_bundle_id "$plist_path")
+        [[ "$bundle_id" == "unknown" ]] && continue
+        if [[ "$INCLUDE_APPLE" == false ]] && is_apple_id "$bundle_id"; then continue; fi
+
+        # If a target was given, filter by it
+        if [[ -n "$target_id" ]]; then
+            if ! echo "$bundle_id" | grep -qi "$target_id"; then
+                continue
+            fi
+        fi
+
+        local device_uuid
+        device_uuid=$(device_uuid_from_path "$plist_path")
+        local device_name
+        device_name=$(get_device_name "$device_uuid")
+
+        while IFS= read -r db_path; do
+            [[ -z "$db_path" ]] && continue
+            db_paths+=("$db_path")
+            db_bundle_ids+=("$bundle_id")
+            db_labels+=("$(basename "$db_path")  [$bundle_id — $device_name]")
+        done < <(find "$container_dir" \( -name "*.sqlite" -o -name "*.db" \) 2>/dev/null)
+    done < <(find "$SIM_BASE" \( -path "*/Containers/Data/Application/*" -o -path "*/Containers/Shared/AppGroup/*" \) \
+        -name "$METADATA_FILE" 2>/dev/null)
+
+    local count=${#db_paths[@]}
+
+    if [[ "$count" -eq 0 ]]; then
+        echo "No databases found."
+        exit 1
+    fi
+
+    local idx=0
+    if [[ "$count" -gt 1 ]]; then
+        echo ""
+        echo "Pick a default database:"
+        echo ""
+        for i in "${!db_labels[@]}"; do
+            printf "  %d) %s\n" $((i + 1)) "${db_labels[$i]}"
+        done
+        echo ""
+
+        read -rp "Choice [1-$count]: " choice
+
+        if ! [[ "$choice" =~ ^[0-9]+$ ]] || [[ "$choice" -lt 1 ]] || [[ "$choice" -gt "$count" ]]; then
+            echo "Invalid selection."
+            exit 1
+        fi
+        idx=$((choice - 1))
+    fi
+
+    # Store bundle_id and db_name instead of full path
+    local db_name
+    db_name=$(basename "${db_paths[$idx]}")
+    local bundle_id="${db_bundle_ids[$idx]}"
+    printf "%s\n%s\n" "$bundle_id" "$db_name" > "$DEFAULT_FILE"
+    echo "Default set: ${db_labels[$idx]}"
+}
+
+# iOS system databases that are never the user's app database
+SYSTEM_DBS="httpstorages.sqlite"
+
+is_system_db() {
+    local name="$1"
+    echo "$SYSTEM_DBS" | grep -qiw "$name"
+}
+
+# Auto-detect: find all non-Apple, non-system databases and return the path if there's exactly one
+auto_detect_db() {
+    local db_paths=()
+    local db_labels=()
+
+    while IFS= read -r plist_path; do
+        [[ -z "$plist_path" ]] && continue
+        local bundle_id
+        bundle_id=$(get_bundle_id "$plist_path")
+        [[ "$bundle_id" == "unknown" ]] && continue
+        is_apple_id "$bundle_id" && continue
+
+        local container_dir
+        container_dir=$(dirname "$plist_path")
+
+        while IFS= read -r db_path; do
+            [[ -z "$db_path" ]] && continue
+            is_system_db "$(basename "$db_path")" && continue
+            db_paths+=("$db_path")
+            db_labels+=("$(basename "$db_path") [$bundle_id]")
+        done < <(find "$container_dir" \( -name "*.sqlite" -o -name "*.db" \) 2>/dev/null)
+    done < <(find "$SIM_BASE" \( -path "*/Containers/Data/Application/*" -o -path "*/Containers/Shared/AppGroup/*" \) \
+        -name "$METADATA_FILE" 2>/dev/null)
+
+    if [[ ${#db_paths[@]} -eq 1 ]]; then
+        echo "${db_paths[0]}"
+        return 0
+    elif [[ ${#db_paths[@]} -gt 1 ]]; then
+        echo "Multiple databases found, can't auto-detect. Run 'simdb default' to pick one:" >&2
+        for label in "${db_labels[@]}"; do
+            echo "  - $label" >&2
+        done
+        return 1
+    else
+        echo "No app databases found in simulator." >&2
+        return 1
+    fi
+}
+
+open_default() {
+    # Try the saved default first
+    if [[ -f "$DEFAULT_FILE" ]]; then
+        local bundle_id db_name
+        { read -r bundle_id; read -r db_name; } < "$DEFAULT_FILE"
+
+        if [[ -n "$bundle_id" ]] && [[ -n "$db_name" ]]; then
+            local db_path
+            db_path=$(find_db_path "$bundle_id" "$db_name")
+
+            if [[ -n "$db_path" ]]; then
+                echo "Opening default: $db_name [$bundle_id]" >&2
+                run_sqlite3 "$db_path"
+                return
+            fi
+            echo "Saved default '$db_name' not found, trying auto-detect..." >&2
+        fi
+    fi
+
+    # No default or default not found — try auto-detect
+    local db_path
+    if db_path=$(auto_detect_db); then
+        echo "Auto-detected: $(basename "$db_path")" >&2
+        run_sqlite3 "$db_path"
+    else
+        # Interactive session: show usage; non-interactive: error already printed
+        if [[ -t 0 ]] && [[ -z "$QUERY_SQL" ]] && [[ "$LIST_TABLES" == false ]] && [[ -z "$SELECT_TABLE" ]]; then
+            usage
+        fi
+        exit 1
+    fi
+}
+
+# --- List ---
+
+list_databases() {
+    echo "Searching for databases in simulator containers..."
+    echo ""
+    printf "%-45s %-25s %s\n" "BUNDLE IDENTIFIER" "DATABASE" "DEVICE"
+    printf "%-45s %-25s %s\n" "-----------------" "--------" "------"
+
+    find "$SIM_BASE" \( -path "*/Containers/Data/Application/*" -o -path "*/Containers/Shared/AppGroup/*" \) \
+        -name "$METADATA_FILE" 2>/dev/null | while IFS= read -r plist_path; do
+
+        local container_dir
+        container_dir=$(dirname "$plist_path")
+
+        local bundle_id
+        bundle_id=$(get_bundle_id "$plist_path")
+        [[ "$bundle_id" == "unknown" ]] && continue
+        if [[ "$INCLUDE_APPLE" == false ]] && is_apple_id "$bundle_id"; then continue; fi
+
+        local device_uuid
+        device_uuid=$(device_uuid_from_path "$plist_path")
+        local device_name
+        device_name=$(get_device_name "$device_uuid")
+
+        while IFS= read -r db_path; do
+            [[ -z "$db_path" ]] && continue
+            printf "%-45s %-25s %s\n" "$bundle_id" "$(basename "$db_path")" "[$device_name]"
+        done < <(find "$container_dir" \( -name "*.sqlite" -o -name "*.db" \) 2>/dev/null)
+    done
+}
+
+# --- Open ---
+
+open_database() {
+    local target_id="$1"
+    echo "Searching for databases matching '$target_id'..." >&2
+
+    local db_paths=()
+    local db_labels=()
+
+    while IFS= read -r plist_path; do
+        [[ -z "$plist_path" ]] && continue
+
+        local container_dir
+        container_dir=$(dirname "$plist_path")
+
+        local bundle_id
+        bundle_id=$(get_bundle_id "$plist_path")
+        if [[ "$INCLUDE_APPLE" == false ]] && is_apple_id "$bundle_id"; then continue; fi
+
+        # Match: substring (case-insensitive)
+        if echo "$bundle_id" | grep -qi "$target_id"; then
+            local device_uuid
+            device_uuid=$(device_uuid_from_path "$plist_path")
+            local device_name
+            device_name=$(get_device_name "$device_uuid")
+
+            while IFS= read -r db_path; do
+                [[ -z "$db_path" ]] && continue
+                db_paths+=("$db_path")
+                db_labels+=("$(basename "$db_path")  [$bundle_id — $device_name]")
+            done < <(find "$container_dir" \( -name "*.sqlite" -o -name "*.db" \) 2>/dev/null)
+        fi
+    done < <(find "$SIM_BASE" \( -path "*/Containers/Data/Application/*" -o -path "*/Containers/Shared/AppGroup/*" \) \
+        -name "$METADATA_FILE" 2>/dev/null)
+
+    local count=${#db_paths[@]}
+
+    if [[ "$count" -eq 0 ]]; then
+        echo "No databases found for '$target_id'."
+        echo "Tip: run 'simdb --list' to see all available databases."
+        exit 1
+    fi
+
+    # Filter out system dbs — if that leaves exactly one, use it directly
+    if [[ "$count" -gt 1 ]]; then
+        local filtered_paths=()
+        local filtered_labels=()
+        for i in "${!db_paths[@]}"; do
+            if ! is_system_db "$(basename "${db_paths[$i]}")"; then
+                filtered_paths+=("${db_paths[$i]}")
+                filtered_labels+=("${db_labels[$i]}")
+            fi
+        done
+        if [[ ${#filtered_paths[@]} -eq 1 ]]; then
+            echo "Found: ${filtered_labels[0]}" >&2
+            run_sqlite3 "${filtered_paths[0]}"
+            return
+        fi
+    fi
+
+    if [[ "$count" -eq 1 ]]; then
+        echo "Found: ${db_labels[0]}" >&2
+        run_sqlite3 "${db_paths[0]}"
+        return
+    fi
+
+    echo "" >&2
+    echo "Found $count databases:" >&2
+    echo "" >&2
+    for i in "${!db_labels[@]}"; do
+        printf "  %d) %s\n" $((i + 1)) "${db_labels[$i]}" >&2
+    done
+    echo "" >&2
+
+    read -rp "Pick a database [1-$count]: " choice
+
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [[ "$choice" -lt 1 ]] || [[ "$choice" -gt "$count" ]]; then
+        echo "Invalid selection."
+        exit 1
+    fi
+
+    local idx=$((choice - 1))
+    echo "Opening: ${db_labels[$idx]}" >&2
+    run_sqlite3 "${db_paths[$idx]}"
+}
+
+# --- Device (physical) ---
+
+DEVICE_CACHE_DIR="/tmp/simdb-device"
+
+cmd_device() {
+    local device_id="${1:-}"
+    local target="${2:-}"
+
+    # No args: list connected devices
+    if [[ -z "$device_id" ]]; then
+        echo "Connected devices:"
+        echo ""
+        xcrun devicectl list devices 2>&1
+        return
+    fi
+
+    if [[ -z "$target" ]]; then
+        echo "Usage: simdb device <device> <bundle-id-or-alias>"
+        exit 1
+    fi
+
+    # Resolve alias
+    local bundle_id
+    bundle_id=$(resolve_alias "$target")
+
+    # Cache dir keyed by device name + bundle id
+    local safe_device safe_bundle
+    safe_device=$(echo "$device_id" | tr -cs 'a-zA-Z0-9_-' '_')
+    safe_bundle=$(echo "$bundle_id" | tr -cs 'a-zA-Z0-9._-' '_')
+    local cache_dir="$DEVICE_CACHE_DIR/${safe_device}/${safe_bundle}"
+
+    # Pull if cache doesn't exist or --refresh requested
+    if [[ "$REFRESH_DEVICE" == true ]] || [[ ! -d "$cache_dir" ]]; then
+        echo "Pulling app container from device..." >&2
+        echo "  Device: $device_id" >&2
+        echo "  Bundle: $bundle_id" >&2
+
+        # Clean previous cache for this app
+        rm -rf "$cache_dir"
+        mkdir -p "$cache_dir"
+
+        if ! xcrun devicectl device copy from \
+            --device "$device_id" \
+            --source "/" \
+            --domain-type appDataContainer \
+            --domain-identifier "$bundle_id" \
+            --destination "$cache_dir" 2>&1; then
+            echo "Failed to pull container from device." >&2
+            echo "Make sure the device is connected and unlocked." >&2
+            rm -rf "$cache_dir"
+            exit 1
+        fi
+        echo "Container pulled to: $cache_dir" >&2
+    else
+        echo "Using cached container (use --refresh to re-pull)" >&2
+    fi
+
+    # Find databases in the pulled container
+    local db_paths=()
+    local db_labels=()
+
+    while IFS= read -r db_path; do
+        [[ -z "$db_path" ]] && continue
+        local db_name
+        db_name=$(basename "$db_path")
+        is_system_db "$db_name" && continue
+        db_paths+=("$db_path")
+        db_labels+=("$db_name")
+    done < <(find "$cache_dir" \( -name "*.sqlite" -o -name "*.db" \) 2>/dev/null)
+
+    local count=${#db_paths[@]}
+
+    if [[ "$count" -eq 0 ]]; then
+        echo "No databases found in container for '$bundle_id'."
+        exit 1
+    fi
+
+    if [[ "$count" -eq 1 ]]; then
+        echo "Found: ${db_labels[0]} [$bundle_id @ $device_id]" >&2
+        run_sqlite3 "${db_paths[0]}"
+        return
+    fi
+
+    # Multiple dbs — interactive picker
+    echo "" >&2
+    echo "Found $count databases:" >&2
+    echo "" >&2
+    for i in "${!db_labels[@]}"; do
+        printf "  %d) %s\n" $((i + 1)) "${db_labels[$i]}" >&2
+    done
+    echo "" >&2
+
+    read -rp "Pick a database [1-$count]: " choice
+
+    if ! [[ "$choice" =~ ^[0-9]+$ ]] || [[ "$choice" -lt 1 ]] || [[ "$choice" -gt "$count" ]]; then
+        echo "Invalid selection."
+        exit 1
+    fi
+
+    local idx=$((choice - 1))
+    echo "Opening: ${db_labels[$idx]}" >&2
+    run_sqlite3 "${db_paths[$idx]}"
+}
+
+# --- Push to device ---
+
+cmd_push() {
+    local device_id="${1:-}"
+    local target="${2:-}"
+
+    if [[ -z "$device_id" ]] || [[ -z "$target" ]]; then
+        echo "Usage: simdb push <device> <bundle-id-or-alias>"
+        exit 1
+    fi
+
+    local bundle_id
+    bundle_id=$(resolve_alias "$target")
+
+    # Find the cached container
+    local safe_device safe_bundle
+    safe_device=$(echo "$device_id" | tr -cs 'a-zA-Z0-9_-' '_')
+    safe_bundle=$(echo "$bundle_id" | tr -cs 'a-zA-Z0-9._-' '_')
+    local cache_dir="$DEVICE_CACHE_DIR/${safe_device}/${safe_bundle}"
+
+    if [[ ! -d "$cache_dir" ]]; then
+        echo "No cached container found for '$bundle_id' on '$device_id'."
+        echo "Run 'simdb device \"$device_id\" $target' first to pull the container."
+        exit 1
+    fi
+
+    # Find the db file(s) to push
+    local db_paths=()
+    while IFS= read -r db_path; do
+        [[ -z "$db_path" ]] && continue
+        is_system_db "$(basename "$db_path")" && continue
+        db_paths+=("$db_path")
+    done < <(find "$cache_dir" \( -name "*.sqlite" -o -name "*.db" \) 2>/dev/null)
+
+    if [[ ${#db_paths[@]} -eq 0 ]]; then
+        echo "No databases found in cache."
+        exit 1
+    fi
+
+    # For each db, push it and its WAL/SHM files
+    for db_path in "${db_paths[@]}"; do
+        local db_name
+        db_name=$(basename "$db_path")
+        local db_dir
+        db_dir=$(dirname "$db_path")
+
+        # Get the relative path within the container (strip cache_dir prefix)
+        local rel_dir
+        rel_dir=$(echo "$db_dir" | sed "s|^$cache_dir/||")
+
+        echo "Pushing $db_name to device..." >&2
+        echo "  Device: $device_id" >&2
+        echo "  Bundle: $bundle_id" >&2
+        echo "  Destination: $rel_dir/" >&2
+
+        # Collect the db file + WAL/SHM companions
+        local source_args=()
+        for f in "$db_path" "${db_path}-wal" "${db_path}-shm"; do
+            if [[ -f "$f" ]]; then
+                source_args+=(--source "$f")
+            fi
+        done
+
+        if ! xcrun devicectl device copy to \
+            --device "$device_id" \
+            "${source_args[@]}" \
+            --destination "$rel_dir/" \
+            --domain-type appDataContainer \
+            --domain-identifier "$bundle_id" 2>&1; then
+            echo "Failed to push $db_name to device." >&2
+            echo "Make sure the device is connected, unlocked, and the app is not running." >&2
+            exit 1
+        fi
+
+        echo "Pushed $db_name successfully." >&2
+    done
+}
+
+# --- Main ---
+
+if [[ ! -d "$SIM_BASE" ]]; then
+    echo "Simulator devices directory not found: $SIM_BASE"
+    exit 1
+fi
+
+INCLUDE_APPLE=false
+SELECT_TABLE=""
+QUERY_SQL=""
+LIST_TABLES=false
+OUTPUT_MODE="line"
+REFRESH_DEVICE=false
+args=()
+expect=""
+for i in "$@"; do
+    if [[ -n "$expect" ]]; then
+        case "$expect" in
+            select) SELECT_TABLE="$i" ;;
+            query)  QUERY_SQL="$i" ;;
+            mode)   OUTPUT_MODE="$i" ;;
+        esac
+        expect=""
+        continue
+    fi
+    case "$i" in
+        -a|--all) INCLUDE_APPLE=true ;;
+        -s|--select) expect="select" ;;
+        -q|--query)  expect="query" ;;
+        -m|--mode)   expect="mode" ;;
+        -t|--tables) LIST_TABLES=true ;;
+        --refresh) REFRESH_DEVICE=true ;;
+        *) args+=("$i") ;;
+    esac
+done
+if [[ -n "$expect" ]]; then
+    echo "Error: --$expect requires a value."
+    exit 1
+fi
+
+case "${args[0]:-}" in
+    -h|--help)
+        usage
+        ;;
+    -l|--list)
+        list_databases
+        ;;
+    alias)
+        cmd_alias "${args[1]:-}" "${args[2]:-}"
+        ;;
+    device)
+        cmd_device "${args[1]:-}" "${args[2]:-}"
+        ;;
+    push)
+        cmd_push "${args[1]:-}" "${args[2]:-}"
+        ;;
+    default)
+        cmd_default "${args[1]:-}"
+        ;;
+    "")
+        open_default
+        ;;
+    *)
+        # Resolve alias before searching
+        resolved=$(resolve_alias "${args[0]}")
+        open_database "$resolved"
+        ;;
+esac
