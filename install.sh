@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # simdb install script
-# Installs the simdb CLI and registers the MCP server with Claude Code.
+# Installs the simdb CLI and the MCP server. Auto-registers with Claude Code
+# if the `claude` CLI is available; otherwise prints config for other MCP clients.
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="$HOME/.local/bin"
@@ -43,7 +44,7 @@ fi
 if ! command -v node >/dev/null 2>&1; then
     echo ""
     echo "Skipping MCP server: Node.js is not installed."
-    echo "Install Node.js (https://nodejs.org) and re-run to enable the Claude Code integration."
+    echo "Install Node.js (https://nodejs.org) and re-run to enable MCP integration."
     exit 0
 fi
 
@@ -56,7 +57,9 @@ echo "Installing MCP server dependencies..."
 (cd "$MCP_DIR" && npm install --silent)
 echo "MCP server installed at: $MCP_DIR"
 
-# --- Register with Claude Code ---
+# --- Register with MCP client ---
+
+NODE_BIN="$(command -v node)"
 
 if command -v claude >/dev/null 2>&1; then
     echo ""
@@ -65,14 +68,24 @@ if command -v claude >/dev/null 2>&1; then
         echo "Already registered. To re-register, run:"
         echo "  claude mcp remove simdb && $0"
     else
-        claude mcp add --scope user --transport stdio simdb -- node "$MCP_DIR/server.mjs"
+        claude mcp add --scope user --transport stdio simdb -- "$NODE_BIN" "$MCP_DIR/server.mjs"
     fi
-else
-    echo ""
-    echo "Skipping Claude Code registration: 'claude' CLI not found."
-    echo "After installing Claude Code, run:"
-    echo "  claude mcp add --scope user --transport stdio simdb -- node $MCP_DIR/server.mjs"
 fi
+
+echo ""
+echo "MCP server is at: $MCP_DIR/server.mjs"
+echo "For other MCP clients (Cursor, Zed, Continue, Cline, etc.), add this to your client's MCP config:"
+echo ""
+cat <<JSON
+{
+  "mcpServers": {
+    "simdb": {
+      "command": "$NODE_BIN",
+      "args": ["$MCP_DIR/server.mjs"]
+    }
+  }
+}
+JSON
 
 echo ""
 echo "Done! Try:"

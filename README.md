@@ -1,19 +1,19 @@
 # simdb
 
-A CLI tool for inspecting and modifying SQLite databases inside iOS Simulator and physical iOS device app containers, with Claude Code MCP integration.
+A CLI tool for inspecting and modifying SQLite databases inside iOS Simulator and physical iOS device app containers, plus a bundled MCP server for AI agent integration.
 
 ## What it does
 
 - Find and open the SQLite database for any installed simulator app by bundle id (or alias).
 - Pull the app data container off a physical iPhone/iPad and query the local copy.
 - Push the (possibly modified) database back to a physical device.
-- Ships with a Model Context Protocol (MCP) server so Claude Code can run queries directly against your simulator/device databases.
+- Ships with a Model Context Protocol (MCP) server so any MCP-capable agent (Claude Code, Cursor, Zed, Continue, Cline, custom clients, etc.) can run queries directly against your simulator/device databases.
 
 ## Prerequisites
 
 - macOS with Xcode or Xcode Command Line Tools (`sqlite3`, `xcrun devicectl`)
-- Node.js (only required for the Claude Code MCP integration)
-- Claude Code (only required for the MCP integration)
+- Node.js (only required for the MCP integration)
+- An MCP-capable client (only required for MCP usage)
 
 ## Install
 
@@ -27,7 +27,8 @@ The installer:
 
 - Copies `simdb` to `~/.local/bin/simdb`
 - Installs the MCP server to `~/.local/share/simdb-mcp/`
-- Registers the MCP server with Claude Code globally (`--scope user`)
+- Auto-registers with Claude Code if the `claude` CLI is available (`--scope user`)
+- Prints a JSON config snippet for other MCP clients
 
 If `~/.local/bin` is not in your `PATH`, add it to your shell config:
 
@@ -60,9 +61,38 @@ simdb push "Felipe's iPhone" myapp                    # push modified db back
 
 Run `simdb --help` for the full reference.
 
-## Claude Code MCP tools
+## MCP integration
 
-After install, restart your Claude Code session (or `/mcp`) and Claude will have these tools:
+The bundled MCP server speaks the standard [Model Context Protocol](https://modelcontextprotocol.io) over stdio, so any MCP-capable client can use it.
+
+### Claude Code
+
+Auto-registered by `install.sh`. Restart your session or run `/mcp` to load.
+
+To register manually:
+
+```bash
+claude mcp add --scope user --transport stdio simdb -- node ~/.local/share/simdb-mcp/server.mjs
+```
+
+### Other MCP clients (Cursor, Zed, Continue, Cline, etc.)
+
+Add the following to your client's MCP server config (path/format varies by client):
+
+```json
+{
+  "mcpServers": {
+    "simdb": {
+      "command": "node",
+      "args": ["/Users/YOU/.local/share/simdb-mcp/server.mjs"]
+    }
+  }
+}
+```
+
+Use the absolute path `node` resolves to (`which node`) if your client doesn't pick it up from PATH.
+
+### Tools exposed
 
 | Tool | What it does |
 | --- | --- |
@@ -88,3 +118,5 @@ rm -f ~/.local/bin/simdb
 rm -rf ~/.local/share/simdb-mcp
 claude mcp remove simdb 2>/dev/null || true
 ```
+
+For other MCP clients, remove the `simdb` entry from their config manually.
